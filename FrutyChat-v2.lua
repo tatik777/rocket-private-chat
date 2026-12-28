@@ -1,459 +1,895 @@
--- FrutyChat | FrutyHub-style UI + Firebase room chat + overhead message bubbles
--- Client-side version. For a public Roblox experience, relay messages through a
--- server Script and Roblox TextService filtering before displaying user text.
+-- MOBILE CHAT
+-- Firebase networking + compact mobile UI
+-- Classic Roblox bubble animations
+
+-- CONFIGURATION
 
 local ROOM_NAME = "fruty_private_777"
 local DB_URL = "https://frutychat-default-rtdb.firebaseio.com"
+
 local UPDATE_INTERVAL = 1.5
 local MESSAGE_COOLDOWN = 0.5
-local MAX_MESSAGE_LENGTH = 500
-local BUBBLE_DURATION = 5
+local MAX_MESSAGE_LENGTH = 180
+local BUBBLE_DURATION = 8
+local MAX_BUBBLE_DISTANCE = 100
+
+-- SERVICES
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TextService = game:GetService("TextService")
 local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
-local Orange = Color3.fromRGB(255, 140, 0)
-local NameOrange = Color3.fromRGB(255, 155, 40)
-local Background = Color3.fromRGB(10, 4, 4)
-local Panel = Color3.fromRGB(20, 14, 14)
-local Card = Color3.fromRGB(29, 23, 23)
-local White = Color3.new(1, 1, 1)
-local roomURL = DB_URL:gsub("/+$", "") .. "/" .. ROOM_NAME .. ".json"
+
+local roomURL = DB_URL .. "/" .. ROOM_NAME .. ".json"
 local httpRequest = request or http_request or (syn and syn.request)
+
+-- COLORS
+
+local WHITE = Color3.fromRGB(250,250,250)
+local BLACK = Color3.fromRGB(0,0,0)
+
+local BUTTON_GREY = Color3.fromRGB(48,50,53)
+local INPUT_GREY = Color3.fromRGB(82,84,88)
+local MUTED = Color3.fromRGB(205,207,210)
+local BLUE = Color3.fromRGB(0,120,255)
+
+-- STATE
 
 local shownKeys = {}
 local pendingLocal = {}
+local bubbleByUser = {}
+
 local lastSend = 0
 local sending = false
-local menuOpen = false
-local minimized = false
-local bubbleTokens = {}
+local panelOpen = false
+local initialHistoryLoaded = false
 
-local old = playerGui:FindFirstChild("FrutyChat")
-if old then old:Destroy() end
+-- CLEANUP
 
-local function New(class, parent, props)
-    local obj = Instance.new(class)
-    for k, v in pairs(props or {}) do obj[k] = v end
+local old = playerGui:FindFirstChild("MobileChatUI")
+
+if old then
+    old:Destroy()
+end
+
+-- HELPERS
+
+local function make(className,parent,props)
+    local obj = Instance.new(className)
+
+    for k,v in pairs(props or {}) do
+        obj[k] = v
+    end
+
     obj.Parent = parent
     return obj
 end
 
-local function Corner(obj, radius)
-    New("UICorner", obj, {CornerRadius = UDim.new(0, radius)})
-end
-
-local function Tween(obj, duration, props, style, direction)
-    local t = TweenService:Create(obj, TweenInfo.new(
-        duration, style or Enum.EasingStyle.Quart,
-        direction or Enum.EasingDirection.Out
-    ), props)
-    t:Play()
-    return t
-end
-
-local function Drag(target, handle)
-    local active, start, origin, activeInput
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1
-        and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        active, start, origin, activeInput = true, input.Position, target.Position, input
-        input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then active = false end
-        end)
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if not active then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch then
-            if activeInput and activeInput.UserInputType == Enum.UserInputType.Touch
-            and input ~= activeInput then return end
-            local delta = input.Position - start
-            target.Position = UDim2.new(
-                origin.X.Scale, origin.X.Offset + delta.X,
-                origin.Y.Scale, origin.Y.Offset + delta.Y
-            )
-        end
-    end)
-end
-
-local Gui = New("ScreenGui", playerGui, {
-    Name = "FrutyChat", ResetOnSpawn = false, IgnoreGuiInset = true,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 2147483646
-})
-
--- Floating opening button, matching the FrutyHub pill style.
-local Open = New("TextButton", Gui, {
-    Name = "OpenButton", AnchorPoint = Vector2.new(0.5, 0),
-    Position = UDim2.new(0.5, 0, 0, 8), Size = UDim2.fromOffset(180, 44),
-    BackgroundColor3 = Panel, BackgroundTransparency = 0.08,
-    BorderSizePixel = 0, Text = "", AutoButtonColor = false, ZIndex = 50
-})
-Corner(Open, 30)
-New("UIStroke", Open, {Color = Orange, Thickness = 2.35})
-local moveHandle = New("TextButton", Open, {
-    Size = UDim2.fromOffset(44, 44), BackgroundTransparency = 1,
-    Text = "", AutoButtonColor = false, ZIndex = 51
-})
--- Simple four-way move icon.
-for _, spec in ipairs({
-    {UDim2.fromOffset(21, 12), UDim2.fromOffset(2, 1), 0},
-    {UDim2.fromOffset(21, 12), UDim2.fromOffset(2, 1), 90}
-}) do
-    New("Frame", moveHandle, {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(22, 22),
-        Size = spec[1], BackgroundColor3 = Orange, BorderSizePixel = 0,
-        Rotation = spec[3], ZIndex = 52
+local function corner(obj,radius)
+    make("UICorner",obj,{
+        CornerRadius = UDim.new(0,radius)
     })
 end
-New("TextLabel", Open, {
-    Position = UDim2.fromOffset(55, 0), Size = UDim2.new(1, -65, 1, 0),
-    BackgroundTransparency = 1, Text = "FrutyChat", TextColor3 = White,
-    TextSize = 17, Font = Enum.Font.GothamMedium, ZIndex = 51
-})
-Drag(Open, moveHandle)
 
--- Main window.
-local Menu = New("Frame", Gui, {
-    Name = "MainMenu", AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(598, 470),
-    BackgroundColor3 = Background, BackgroundTransparency = 0.03,
-    BorderSizePixel = 0, Visible = false, ClipsDescendants = true
-})
-Corner(Menu, 18)
-New("UIStroke", Menu, {Color = Orange, Thickness = 2})
-local Scale = New("UIScale", Menu, {Scale = 1})
+-- GUI ROOT
 
-local Header = New("Frame", Menu, {
-    Size = UDim2.new(1, 0, 0, 48), BackgroundColor3 = Panel,
-    BackgroundTransparency = 0.12, BorderSizePixel = 0
-})
-New("TextLabel", Header, {
-    Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -130, 1, 0),
-    BackgroundTransparency = 1, Text = "FrutyChat", TextColor3 = Orange,
-    TextSize = 19, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left
-})
-local roomLabel = New("TextLabel", Header, {
-    Position = UDim2.new(1, -180, 0, 0), Size = UDim2.fromOffset(112, 48),
-    BackgroundTransparency = 1, Text = "ROOM • " .. ROOM_NAME,
-    TextColor3 = Color3.fromRGB(170, 150, 140), TextSize = 10,
-    Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Right
-})
-local Minimize = New("TextButton", Header, {
-    Position = UDim2.new(1, -52, 0, 9), Size = UDim2.fromOffset(34, 30),
-    BackgroundColor3 = Color3.fromRGB(55, 30, 15), Text = "—",
-    TextColor3 = Orange, TextSize = 17, Font = Enum.Font.GothamBold,
-    BorderSizePixel = 0, AutoButtonColor = false
-})
-Corner(Minimize, 8)
-local Clear = New("TextButton", Header, {
-    Position = UDim2.new(1, -94, 0, 9), Size = UDim2.fromOffset(36, 30),
-    BackgroundColor3 = Color3.fromRGB(55, 30, 15), Text = "CLR",
-    TextColor3 = Orange, TextSize = 10, Font = Enum.Font.GothamBold,
-    BorderSizePixel = 0, AutoButtonColor = false
-})
-Corner(Clear, 8)
-
-local Messages = New("ScrollingFrame", Menu, {
-    Name = "Messages", Position = UDim2.fromOffset(12, 60),
-    Size = UDim2.new(1, -24, 1, -122), BackgroundColor3 = Color3.fromRGB(16, 11, 11),
-    BorderSizePixel = 0, ScrollBarThickness = 4,
-    ScrollBarImageColor3 = Orange, AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    CanvasSize = UDim2.new(0, 0, 0, 0), ScrollingDirection = Enum.ScrollingDirection.Y
-})
-Corner(Messages, 10)
-New("UIPadding", Messages, {
-    PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10),
-    PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)
-})
-local List = New("UIListLayout", Messages, {
-    Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder
+local gui = make("ScreenGui",playerGui,{
+    Name = "MobileChatUI",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 100
 })
 
-local Input = New("TextBox", Menu, {
-    Name = "MessageInput", Position = UDim2.new(0, 12, 1, -50),
-    Size = UDim2.new(1, -68, 0, 38), BackgroundColor3 = Panel,
-    BorderSizePixel = 0, Text = "", PlaceholderText = "Написать сообщение...",
-    PlaceholderColor3 = Color3.fromRGB(145, 130, 120), TextColor3 = White,
-    TextSize = 13, Font = Enum.Font.Gotham, ClearTextOnFocus = false,
-    TextXAlignment = Enum.TextXAlignment.Left
-})
-Corner(Input, 8)
-New("UIPadding", Input, {PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 8)})
-local Send = New("TextButton", Menu, {
-    Name = "Send", Position = UDim2.new(1, -48, 1, -50),
-    Size = UDim2.fromOffset(36, 38), BackgroundColor3 = Orange,
-    BorderSizePixel = 0, Text = "➤", TextColor3 = Background,
-    TextSize = 17, Font = Enum.Font.GothamBold, AutoButtonColor = true
-})
-Corner(Send, 8)
+-- CIRCLE BUTTON
 
-local function FitScale()
-    local view = workspace.CurrentCamera.ViewportSize
-    return math.min(view.X * 0.92 / 598, view.Y * 0.86 / 470, 1)
-end
-Scale.Scale = FitScale()
-workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
-    Scale.Scale = FitScale()
-end)
+local launcher = make("TextButton",gui,{
+    Name = "ChatLauncher",
+    Position = UDim2.new(0,12,0,68),
+    Size = UDim2.fromOffset(48,48),
+    BackgroundColor3 = BUTTON_GREY,
+    BackgroundTransparency = 0.03,
+    BorderSizePixel = 0,
+    Text = "",
+    AutoButtonColor = false,
+    ZIndex = 30
+})
 
-local function ScrollBottom()
+corner(launcher,24)
+
+make("UIStroke",launcher,{
+    Color = WHITE,
+    Transparency = 0.55,
+    Thickness = 1
+})
+
+-- VECTOR SPEECH ICON
+
+local outline = make("Frame",launcher,{
+    Position = UDim2.fromOffset(10,9),
+    Size = UDim2.fromOffset(28,25),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ZIndex = 31
+})
+
+corner(outline,5)
+
+make("UIStroke",outline,{
+    Color = WHITE,
+    Thickness = 2.2
+})
+
+make("Frame",launcher,{
+    Position = UDim2.fromOffset(17,29),
+    Size = UDim2.fromOffset(14,5),
+    BackgroundColor3 = BUTTON_GREY,
+    BackgroundTransparency = 0.03,
+    BorderSizePixel = 0,
+    ZIndex = 32
+})
+
+make("Frame",launcher,{
+    Position = UDim2.fromOffset(17,29),
+    Size = UDim2.fromOffset(13,2.4),
+    Rotation = 42,
+    BackgroundColor3 = WHITE,
+    BorderSizePixel = 0,
+    ZIndex = 33
+})
+
+make("Frame",launcher,{
+    Position = UDim2.fromOffset(27,29),
+    Size = UDim2.fromOffset(13,2.4),
+    Rotation = -42,
+    BackgroundColor3 = WHITE,
+    BorderSizePixel = 0,
+    ZIndex = 33
+})
+
+make("Frame",outline,{
+    Position = UDim2.fromOffset(6,8),
+    Size = UDim2.fromOffset(16,2.5),
+    BackgroundColor3 = WHITE,
+    BorderSizePixel = 0,
+    ZIndex = 33
+})
+
+make("Frame",outline,{
+    Position = UDim2.fromOffset(9,15),
+    Size = UDim2.fromOffset(10,2.5),
+    BackgroundColor3 = WHITE,
+    BorderSizePixel = 0,
+    ZIndex = 33
+})
+
+-- CHAT PANEL
+
+local panel = make("Frame",gui,{
+    Name = "ChatPanel",
+    Position = UDim2.new(0,12,0,4),
+    Size = UDim2.fromOffset(282,165),
+    BackgroundColor3 = BLACK,
+    BackgroundTransparency = 0.20,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 10
+})
+
+corner(panel,9)
+
+-- MESSAGES
+
+local messages = make("ScrollingFrame",panel,{
+    Name = "Messages",
+    Position = UDim2.fromOffset(8,8),
+    Size = UDim2.new(1,-16,1,-57),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 2,
+    ScrollBarImageColor3 = Color3.fromRGB(170,170,170),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.new(0,0,0,0),
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    ZIndex = 11
+})
+
+make("UIPadding",messages,{
+    PaddingTop = UDim.new(0,3),
+    PaddingBottom = UDim.new(0,3),
+    PaddingLeft = UDim.new(0,3),
+    PaddingRight = UDim.new(0,5)
+})
+
+make("UIListLayout",messages,{
+    Padding = UDim.new(0,3),
+    SortOrder = Enum.SortOrder.LayoutOrder
+})
+
+-- INPUT
+
+local input = make("TextBox",panel,{
+    Name = "MessageInput",
+    Position = UDim2.new(0,8,1,-41),
+    Size = UDim2.new(1,-49,0,33),
+    BackgroundColor3 = INPUT_GREY,
+    BackgroundTransparency = 0.04,
+    BorderSizePixel = 0,
+    Text = "",
+    PlaceholderText = "Tap here to chat",
+    PlaceholderColor3 = MUTED,
+    TextColor3 = WHITE,
+    TextSize = 14,
+    Font = Enum.Font.Gotham,
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12
+})
+
+corner(input,7)
+
+make("UIPadding",input,{
+    PaddingLeft = UDim.new(0,9),
+    PaddingRight = UDim.new(0,6)
+})
+
+-- SEND BUTTON
+
+local sendButton = make("TextButton",panel,{
+    Name = "SendButton",
+    Position = UDim2.new(1,-37,1,-41),
+    Size = UDim2.fromOffset(29,33),
+    BackgroundColor3 = BLUE,
+    BackgroundTransparency = 0,
+    BorderSizePixel = 0,
+    Text = "",
+    AutoButtonColor = true,
+    ZIndex = 12
+})
+
+corner(sendButton,7)
+
+-- SCROLL
+
+local function scrollToBottom()
     task.defer(function()
         task.wait()
-        local y = math.max(0, Messages.AbsoluteCanvasSize.Y - Messages.AbsoluteSize.Y)
-        Tween(Messages, 0.2, {CanvasPosition = Vector2.new(0, y)})
+
+        local y = math.max(
+            0,
+            messages.AbsoluteCanvasSize.Y - messages.AbsoluteSize.Y
+        )
+
+        messages.CanvasPosition = Vector2.new(0,y)
     end)
 end
 
--- Chat rows: own messages on the LEFT, everyone else's on the RIGHT.
-local function AddMessage(key, data, localPreview)
-    if shownKeys[key] or type(data) ~= "table" then return end
+-- ADD MESSAGE
+
+local function addMessage(key,data,localPreview)
+
+    if shownKeys[key] or type(data) ~= "table" then
+        return
+    end
+
     shownKeys[key] = true
 
-    local isMine = tostring(data.user or "") == player.Name
-    if not localPreview and isMine then
-        local sig = tostring(data.text) .. "_" .. tostring(data.time)
-        if pendingLocal[sig] then
-            pendingLocal[sig] = nil
-            return
+    local username = tostring(data.user or "Unknown")
+    local message = tostring(data.text or "")
+
+    local signature = message .. "_" .. tostring(data.time)
+
+    if not localPreview
+    and username == player.Name
+    and pendingLocal[signature] then
+
+        pendingLocal[signature] = nil
+        return
+    end
+
+    make("TextLabel",messages,{
+        Name = "Message_" .. key,
+        Size = UDim2.new(1,-3,0,0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Text = username .. ": " .. message,
+        TextColor3 = WHITE,
+        TextSize = 14,
+        Font = Enum.Font.Gotham,
+        TextWrapped = true,
+        RichText = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        LayoutOrder = tonumber(data.time) or os.time(),
+        ZIndex = 12
+    })
+
+    scrollToBottom()
+end
+
+-- SORT KEYS
+
+local function sortedKeys(data)
+
+    local keys = {}
+
+    for key,value in pairs(data) do
+        if type(key) == "string"
+        and type(value) == "table" then
+            table.insert(keys,key)
         end
     end
 
-    local row = New("Frame", Messages, {
-        Name = "Message_" .. key, Size = UDim2.new(1, -4, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
-        BorderSizePixel = 0, LayoutOrder = tonumber(data.time) or os.time()
-    })
-    local bubble = New("Frame", row, {
-        AnchorPoint = Vector2.new(isMine and 0 or 1, 0),
-        Position = UDim2.new(isMine and 0 or 1, 0, 0, 0),
-        Size = UDim2.new(0.78, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-        BackgroundColor3 = isMine and Color3.fromRGB(55, 31, 13) or Card,
-        BorderSizePixel = 0
-    })
-    Corner(bubble, 10)
-    New("UIStroke", bubble, {
-        Color = isMine and Orange or Color3.fromRGB(85, 62, 48),
-        Thickness = isMine and 1.1 or 0.7, Transparency = isMine and 0.15 or 0.35
-    })
-    New("UIPadding", bubble, {
-        PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 7),
-        PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)
-    })
-    local inner = New("Frame", bubble, {
-        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-        BackgroundTransparency = 1
-    })
-    New("UIListLayout", inner, {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder})
-    New("TextLabel", inner, {
-        Size = UDim2.new(1, 0, 0, 15), BackgroundTransparency = 1,
-        Text = tostring(data.display or data.user or "Unknown"),
-        TextColor3 = isMine and Orange or NameOrange, TextSize = 11,
-        Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 1
-    })
-    New("TextLabel", inner, {
-        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-        BackgroundTransparency = 1, Text = tostring(data.text or ""),
-        TextColor3 = White, TextSize = 13, Font = Enum.Font.Gotham,
-        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
-        LayoutOrder = 2
-    })
-    ScrollBottom()
+    table.sort(keys)
+
+    return keys
 end
 
-local function ClearLocal()
-    for _, child in ipairs(Messages:GetChildren()) do
-        if child:IsA("Frame") then child:Destroy() end
+-- CLASSIC OLD CHAT BUBBLES WITH ANIMATIONS
+
+local function reorganizeBubbles(sender)
+
+    local list = bubbleByUser[sender]
+    if not list then return end
+
+    for i,entry in ipairs(list) do
+
+        local billboard = entry.gui
+
+        if billboard and billboard.Parent then
+
+            local offset = 1.83 + ((#list-i)*0.83)
+
+            TweenService:Create(
+                billboard,
+                TweenInfo.new(
+                    0.15,
+                    Enum.EasingStyle.Quad,
+                    Enum.EasingDirection.Out
+                ),
+                {
+                    StudsOffsetWorldSpace = Vector3.new(0,offset,0)
+                }
+            ):Play()
+
+            local bubble = billboard:FindFirstChild("Bubble")
+            local tail = bubble and bubble:FindFirstChild("Tail")
+
+            if tail then
+                tail.Visible = (i == #list)
+            end
+        end
     end
-    table.clear(shownKeys)
-    table.clear(pendingLocal)
-    Messages.CanvasPosition = Vector2.zero
 end
 
--- One short-lived BillboardGui per sender; new messages replace that sender's bubble.
-local function ShowOverhead(data)
+local function removeBubble(sender,entry)
+
+    local list = bubbleByUser[sender]
+    if not list then return end
+
+    for i,item in ipairs(list) do
+        if item == entry then
+            table.remove(list,i)
+            break
+        end
+    end
+
+    if entry.gui then
+        entry.gui:Destroy()
+    end
+
+    if #list == 0 then
+        bubbleByUser[sender] = nil
+    else
+        reorganizeBubbles(sender)
+    end
+end
+
+local function fadeBubble(sender,entry)
+
+    if entry.fading then return end
+    entry.fading = true
+
+    local billboard = entry.gui
+    local bubble = billboard and billboard:FindFirstChild("Bubble")
+
+    if not bubble then
+        removeBubble(sender,entry)
+        return
+    end
+
+    local fadeInfo = TweenInfo.new(
+        0.22,
+        Enum.EasingStyle.Quad,
+        Enum.EasingDirection.Out
+    )
+
+    TweenService:Create(
+        bubble,
+        fadeInfo,
+        {BackgroundTransparency = 1}
+    ):Play()
+
+    local label = bubble:FindFirstChildOfClass("TextLabel")
+
+    if label then
+        TweenService:Create(
+            label,
+            fadeInfo,
+            {TextTransparency = 1}
+        ):Play()
+    end
+
+    local tail = bubble:FindFirstChild("Tail")
+
+    if tail then
+        TweenService:Create(
+            tail,
+            fadeInfo,
+            {BackgroundTransparency = 1}
+        ):Play()
+    end
+
+    task.delay(0.24,function()
+        removeBubble(sender,entry)
+    end)
+end
+
+local function showOverhead(data)
+
     local sender = tostring(data.user or "")
-    local text = tostring(data.text or "")
-    if sender == "" or text == "" then return end
+    local message = tostring(data.text or "")
+
+    if sender == "" or message == "" then return end
 
     local target
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr.Name == sender then target = plr break end
+
+    for _,candidate in ipairs(Players:GetPlayers()) do
+        if candidate.Name == sender then
+            target = candidate
+            break
+        end
     end
+
     if not target then return end
 
     local character = target.Character
     local head = character and character:FindFirstChild("Head")
+
     if not head then return end
 
-    local oldBubble = head:FindFirstChild("FrutyChatBubble")
-    if oldBubble then oldBubble:Destroy() end
+    bubbleByUser[sender] = bubbleByUser[sender] or {}
 
-    local billboard = New("BillboardGui", head, {
-        Name = "FrutyChatBubble", Adornee = head,
-        Size = UDim2.fromOffset(240, 76), StudsOffset = Vector3.new(0, 2.7, 0),
-        AlwaysOnTop = true, LightInfluence = 0, MaxDistance = 90
-    })
-    local frame = New("Frame", billboard, {
-        Size = UDim2.fromScale(1, 1), BackgroundColor3 = Panel,
-        BackgroundTransparency = 0.06, BorderSizePixel = 0
-    })
-    Corner(frame, 12)
-    New("UIStroke", frame, {Color = Orange, Thickness = 1.5})
-    New("UIPadding", frame, {
-        PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
-        PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)
-    })
-    New("TextLabel", frame, {
-        Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1,
-        Text = tostring(data.display or sender), TextColor3 = Orange,
-        TextSize = 11, Font = Enum.Font.GothamBold,
-        TextXAlignment = Enum.TextXAlignment.Left
-    })
-    New("TextLabel", frame, {
-        Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 1, -18),
-        BackgroundTransparency = 1, Text = text, TextColor3 = White,
-        TextSize = 12, Font = Enum.Font.Gotham, TextWrapped = true,
-        TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top
-    })
+    local list = bubbleByUser[sender]
 
-    local token = (bubbleTokens[sender] or 0) + 1
-    bubbleTokens[sender] = token
-    task.delay(BUBBLE_DURATION, function()
-        if bubbleTokens[sender] == token and billboard.Parent then
-            Tween(frame, 0.25, {BackgroundTransparency = 1})
-            for _, item in ipairs(frame:GetDescendants()) do
-                if item:IsA("TextLabel") then Tween(item, 0.25, {TextTransparency = 1}) end
-                if item:IsA("UIStroke") then Tween(item, 0.25, {Transparency = 1}) end
-            end
-            task.wait(0.28)
-            if billboard.Parent then billboard:Destroy() end
+    while #list >= 4 do
+        local oldest = table.remove(list,1)
+
+        if oldest.gui then
+            oldest.gui:Destroy()
         end
+    end
+
+    local bounds = TextService:GetTextSize(
+        message,
+        20,
+        Enum.Font.SourceSans,
+        Vector2.new(220,1000)
+    )
+
+    local width = math.clamp(bounds.X+16,36,240)
+    local height = math.clamp(bounds.Y+8,30,120)
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "BalaoChatClassico"
+    billboard.Adornee = head
+    billboard.Size = UDim2.fromOffset(0,0)
+    billboard.StudsOffsetWorldSpace = Vector3.new(0,1.83,0)
+    billboard.MaxDistance = MAX_BUBBLE_DISTANCE
+    billboard.AlwaysOnTop = false
+    billboard.Parent = head
+
+    local bubble = Instance.new("Frame")
+    bubble.Name = "Bubble"
+    bubble.AnchorPoint = Vector2.new(0.5,0)
+    bubble.Position = UDim2.new(0.5,0,0,0)
+    bubble.Size = UDim2.fromOffset(width,height)
+    bubble.BackgroundColor3 = Color3.fromRGB(255,255,255)
+    bubble.BorderSizePixel = 0
+    bubble.ZIndex = 2
+    bubble.Parent = billboard
+
+    corner(bubble,4)
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.new(1,-8,1,0)
+    label.Position = UDim2.fromOffset(4,0)
+    label.Text = message
+    label.TextColor3 = Color3.fromRGB(57,68,76)
+    label.TextSize = 20
+    label.Font = Enum.Font.SourceSans
+    label.TextWrapped = true
+    label.ZIndex = 5
+    label.Parent = bubble
+
+    local tail = Instance.new("Frame")
+    tail.Name = "Tail"
+    tail.AnchorPoint = Vector2.new(0.5,0.5)
+    tail.Position = UDim2.new(0.5,0,1,0)
+    tail.Size = UDim2.fromOffset(16,14)
+    tail.Rotation = 45
+    tail.BackgroundColor3 = Color3.fromRGB(255,255,255)
+    tail.BorderSizePixel = 0
+    tail.ZIndex = 1
+    tail.Parent = bubble
+
+    local entry = {
+        gui = billboard,
+        head = head,
+        fading = false
+    }
+
+    table.insert(list,entry)
+    reorganizeBubbles(sender)
+
+    -- ELASTIC APPEAR ANIMATION
+
+    TweenService:Create(
+        billboard,
+        TweenInfo.new(
+            0.18,
+            Enum.EasingStyle.Elastic,
+            Enum.EasingDirection.Out
+        ),
+        {
+            Size = UDim2.fromOffset(width,height+12)
+        }
+    ):Play()
+
+    task.delay(BUBBLE_DURATION,function()
+        fadeBubble(sender,entry)
     end)
 end
 
-local function SortedKeys(data)
-    local keys = {}
-    for key, value in pairs(data) do
-        if type(key) == "string" and type(value) == "table" then
-            table.insert(keys, key)
+-- VISIBILITY AND WALL CHECK
+
+local function updateBubbleVisibility()
+
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+
+    local origin = camera.CFrame.Position
+
+    for sender,list in pairs(bubbleByUser) do
+
+        for _,entry in ipairs(list) do
+
+            local head = entry.head
+            local billboard = entry.gui
+
+            if not head or not head.Parent
+            or not billboard or not billboard.Parent then
+
+                removeBubble(sender,entry)
+
+            else
+
+                local position =
+                    head.Position + Vector3.new(0,1.83,0)
+
+                local screenPoint,onScreen =
+                    camera:WorldToViewportPoint(position)
+
+                local distance = (head.Position-origin).Magnitude
+
+                local visible = onScreen
+                    and screenPoint.Z > 0
+                    and distance <= MAX_BUBBLE_DISTANCE
+
+                if visible then
+
+                    local params = RaycastParams.new()
+
+                    params.FilterType =
+                        Enum.RaycastFilterType.Exclude
+
+                    params.FilterDescendantsInstances = {
+                        player.Character,
+                        head.Parent
+                    }
+
+                    params.IgnoreWater = true
+
+                    local hit = workspace:Raycast(
+                        origin,
+                        position-origin,
+                        params
+                    )
+
+                    visible = hit == nil
+                end
+
+                billboard.Enabled = visible
+            end
         end
     end
-    table.sort(keys)
-    return keys
 end
 
-local function FetchMessages()
-    local url = roomURL .. '?orderBy="$key"&limitToLast=30&nocache=' .. tostring(math.floor(os.clock() * 1000))
-    local ok, response = pcall(function() return game:HttpGet(url) end)
-    if not ok or not response then return end
-    if response == "null" then
-        if next(shownKeys) then ClearLocal() end
+RunService.RenderStepped:Connect(updateBubbleVisibility)
+
+-- FIREBASE FETCH
+
+local function fetchMessages()
+
+    local url = roomURL
+        .. '?orderBy="$key"&limitToLast=40&nocache='
+        .. tostring(math.floor(os.clock()*1000))
+
+    local ok,response = pcall(function()
+        return game:HttpGet(url)
+    end)
+
+    if not ok or not response then
         return
     end
-    local decoded, data = pcall(function() return HttpService:JSONDecode(response) end)
-    if not decoded or type(data) ~= "table" then return end
 
-    for _, key in ipairs(SortedKeys(data)) do
+    if response == "null" then
+
+        if next(shownKeys) then
+
+            for _,child in ipairs(messages:GetChildren()) do
+                if child:IsA("TextLabel") then
+                    child:Destroy()
+                end
+            end
+
+            table.clear(shownKeys)
+            table.clear(pendingLocal)
+        end
+
+        initialHistoryLoaded = true
+        return
+    end
+
+    local decoded,data = pcall(function()
+        return HttpService:JSONDecode(response)
+    end)
+
+    if not decoded or type(data) ~= "table" then
+        return
+    end
+
+    local isInitialHistory = not initialHistoryLoaded
+
+    for _,key in ipairs(sortedKeys(data)) do
+
         if not shownKeys[key] then
-            AddMessage(key, data[key], false)
-            ShowOverhead(data[key])
+
+            local item = data[key]
+
+            local username = tostring(item.user or "")
+            local messageText = tostring(item.text or "")
+            local signature = messageText .. "_" .. tostring(item.time)
+
+            local isOwnPendingEcho =
+                username == player.Name
+                and pendingLocal[signature] == true
+
+            addMessage(key,item,false)
+
+            if not isInitialHistory and not isOwnPendingEcho then
+                showOverhead(item)
+            end
         end
     end
+
+    initialHistoryLoaded = true
 end
 
-local function SendMessage()
-    if sending or not httpRequest then return end
-    local message = Input.Text:gsub("^%s+", ""):gsub("%s+$", "")
-    if message == "" or #message > MAX_MESSAGE_LENGTH then return end
-    if os.clock() - lastSend < MESSAGE_COOLDOWN then return end
+-- SEND MESSAGE
 
-    lastSend, sending = os.clock(), true
-    Input.Text = ""
+local function sendMessage()
+
+    if sending or not httpRequest then
+        return
+    end
+
+    local message = input.Text:gsub("^%s+",""):gsub("%s+$","")
+
+    if message == "" or #message > MAX_MESSAGE_LENGTH then
+        return
+    end
+
+    if os.clock()-lastSend < MESSAGE_COOLDOWN then
+        return
+    end
+
+    lastSend = os.clock()
+    sending = true
+
+    input.Text = ""
+
     local timestamp = os.time()
+
     local payload = {
-        user = player.Name, display = player.DisplayName,
-        text = message, time = timestamp
+        user = player.Name,
+        display = player.DisplayName,
+        text = message,
+        time = timestamp
     }
-    pendingLocal[message .. "_" .. tostring(timestamp)] = true
-    AddMessage("local_" .. tostring(os.clock()), payload, true)
-    ShowOverhead(payload)
+
+    local signature = message .. "_" .. tostring(timestamp)
+
+    pendingLocal[signature] = true
+
+    local localKey = "local_" .. tostring(os.clock())
+
+    addMessage(localKey,payload,true)
+    showOverhead(payload)
 
     task.spawn(function()
-        local ok = pcall(function()
+
+        local ok,err = pcall(function()
+
             httpRequest({
-                Url = roomURL, Method = "POST",
-                Headers = {["Content-Type"] = "application/json"},
+                Url = roomURL,
+                Method = "POST",
+
+                Headers = {
+                    ["Content-Type"] = "application/json"
+                },
+
                 Body = HttpService:JSONEncode(payload)
             })
+
         end)
+
         if not ok then
-            warn("[FrutyChat] Message send failed")
+            warn("[MobileChat] Send failed: " .. tostring(err))
+            pendingLocal[signature] = nil
         end
+
         task.wait(0.3)
-        FetchMessages()
+
+        fetchMessages()
+
         sending = false
     end)
 end
 
-local function ShowMenu()
-    if menuOpen then return end
-    menuOpen, minimized = true, false
-    Open.Visible = false
-    Menu.Visible = true
-    Menu.Position = UDim2.new(0.5, 0, 0.5, 35)
-    Scale.Scale = FitScale() * 0.92
-    Tween(Menu, 0.28, {Position = UDim2.fromScale(0.5, 0.5)})
-    Tween(Scale, 0.28, {Scale = FitScale()}, Enum.EasingStyle.Back)
-    ScrollBottom()
+-- OPEN / CLOSE
+
+local function togglePanel()
+
+    panelOpen = not panelOpen
+
+    panel.Visible = panelOpen
+    launcher.Visible = true
+
+    if panelOpen then
+        scrollToBottom()
+    end
 end
 
-local function HideMenu()
-    if not menuOpen then return end
-    menuOpen, minimized = false, true
-    Tween(Menu, 0.22, {Position = UDim2.new(0.5, 0, 0.5, 25)})
-    Tween(Scale, 0.22, {Scale = FitScale() * 0.92})
-    task.delay(0.23, function()
-        if not menuOpen then Menu.Visible = false Open.Visible = true end
-    end)
-end
+-- DRAG BUTTON
 
-Open.Activated:Connect(function()
-    if menuOpen then HideMenu() else ShowMenu() end
-end)
-Minimize.Activated:Connect(HideMenu)
-Send.Activated:Connect(SendMessage)
-Input.FocusLost:Connect(function(enterPressed)
-    if enterPressed then SendMessage() end
-end)
+local dragging = false
+local dragInput
+local dragStart
+local startPosition
+local wasDragged = false
 
-Clear.Activated:Connect(function()
-    if not httpRequest then return end
-    Clear.Text = "..."
-    task.spawn(function()
-        local ok, err = pcall(function()
-            httpRequest({Url = roomURL, Method = "DELETE"})
+launcher.InputBegan:Connect(function(inputObject)
+
+    if inputObject.UserInputType == Enum.UserInputType.MouseButton1
+    or inputObject.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = true
+        wasDragged = false
+
+        dragInput = inputObject
+        dragStart = inputObject.Position
+        startPosition = launcher.Position
+
+        inputObject.Changed:Connect(function()
+
+            if inputObject.UserInputState == Enum.UserInputState.End then
+
+                dragging = false
+                dragInput = nil
+
+                task.delay(0.08,function()
+                    wasDragged = false
+                end)
+            end
         end)
-        if ok then
-            ClearLocal()
-        else
-            warn("[FrutyChat] Clear failed: " .. tostring(err))
-        end
-        if Clear.Parent then Clear.Text = "CLR" end
-    end)
+    end
 end)
+
+UserInputService.InputChanged:Connect(function(inputObject)
+
+    if not dragging then
+        return
+    end
+
+    local isMove =
+        inputObject.UserInputType == Enum.UserInputType.MouseMovement
+        or inputObject.UserInputType == Enum.UserInputType.Touch
+
+    if not isMove then
+        return
+    end
+
+    if dragInput
+    and dragInput.UserInputType == Enum.UserInputType.Touch
+    and inputObject ~= dragInput then
+
+        return
+    end
+
+    local delta = inputObject.Position-dragStart
+
+    if math.abs(delta.X)+math.abs(delta.Y) > 5 then
+        wasDragged = true
+    end
+
+    local camera = workspace.CurrentCamera
+
+    local viewport = camera and camera.ViewportSize
+        or Vector2.new(400,800)
+
+    local x = math.clamp(
+        startPosition.X.Offset+delta.X,
+        0,
+        viewport.X-48
+    )
+
+    local y = math.clamp(
+        startPosition.Y.Offset+delta.Y,
+        0,
+        viewport.Y-48
+    )
+
+    launcher.Position = UDim2.new(0,x,0,y)
+end)
+
+launcher.Activated:Connect(function()
+
+    if wasDragged then
+        return
+    end
+
+    togglePanel()
+end)
+
+-- EVENTS
+
+sendButton.Activated:Connect(sendMessage)
+
+input.FocusLost:Connect(function(enterPressed)
+
+    if enterPressed then
+        sendMessage()
+    end
+end)
+
+-- POLLING
 
 task.spawn(function()
-    while Gui.Parent do
-        FetchMessages()
+
+    while gui.Parent do
+
+        fetchMessages()
+
         task.wait(UPDATE_INTERVAL)
     end
 end)
 
-print("[FrutyChat] Initialized")
+print("[MobileChat] Initialized successfully!")
